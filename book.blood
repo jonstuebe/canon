@@ -1,0 +1,301 @@
+/// Audiobook filenames: split on separator dashes, then decide which segment is the author,
+/// which is the series, and what's left is the title.
+///
+/// Pure logic only. A port of `src/book.rs`, where the reasoning behind each pattern is written
+/// out in full.
+namespace canon.book
+
+priv const BRACKETED: Option<regex.Matcher> =
+    (try regex.Matcher.compile(r"[\(\[\{]([^\)\]\}]*)[\)\]\}]", regex.CompileOptions {})).ok()
+/// "Sanderson, Brandon"
+priv const SURNAME_FIRST: Option<regex.Matcher> = (try regex.Matcher.compile(
+    r"^(?P<last>[\p{L}'\x{2019}-]+),\s*(?P<first>[\p{L}'\x{2019}.\s-]+)$",
+    regex.CompileOptions {},
+)).ok()
+/// "The Final Empire by Brandon Sanderson"
+priv const BY_AUTHOR: Option<regex.Matcher> = (try regex.Matcher.compile(
+    r"(?i)^(?P<rest>.*?)\bby\s+(?P<author>[^-]+)$",
+    regex.CompileOptions {},
+)).ok()
+/// "Mistborn, Book 1": the keyword disambiguates, so three digits are fine.
+priv const SERIES_KEYWORD: Option<regex.Matcher> = (try regex.Matcher.compile(
+    r"(?i)^(?P<name>.*\p{L})[,]?\s+(?:(?:book|bk|vol|volume|no\.?)\s*|#\s*)(?P<num>\d{1,3})$",
+    regex.CompileOptions {},
+)).ok()
+/// "Mistborn 01": two digits at most, which keeps "Fahrenheit 451" whole.
+priv const SERIES_BARE: Option<regex.Matcher> =
+    (try regex.Matcher.compile(r"^(?P<name>.*\p{L})\s+(?P<num>\d{1,2})$", regex.CompileOptions {})).ok()
+/// No bare "book" or "audio", which would eat "The Jungle Book".
+priv const BOOK_JUNK: Option<regex.Matcher> = (try regex.Matcher.compile(
+    r"(?i)^(?:unabridged|abridged|audiobook|audiobooks|m4b|m4a|mp3|aac|flac|ogg|opus|\d+kbps|\d+kb|kbps|retail|complete)$",
+    regex.CompileOptions {},
+)).ok()
+priv const NARRATOR: Option<regex.Matcher> = (try regex.Matcher.compile(
+    r"(?i)[,;]?\s*\b(?:narrated|read|performed)\s+by\s+.*$",
+    regex.CompileOptions {},
+)).ok()
+
+/// Lowercase nobiliary particles: the "du" in "Daphne du Maurier".
+priv const PARTICLES: [str; 18] = [
+    "de", "du", "da", "di", "del", "della", "der", "den", "van", "von", "la", "le", "dos", "bin", "ibn", "al", "ter", "ten",
+]
+
+/// Words that never start a person's name and that a title readily does. The second row is in the
+/// name dictionary too, so it has to be ruled out before any lookup.
+priv const TITLE_WORDS: [str; 27] = [
+    "the", "a", "an", "of", "and", "or", "in", "on", "at", "to", "for", "from", "with", "into", "over", "under", "his", "her", "their", "my", "our",
+    "so", "it", "no", "is", "was", "be",
+]
+
+/// Bare lowercase letters and digits, so "C S Lewis" and "c.s. lewis" compare equal.
+priv fn squash(s: str) -> str {
+    let kept = ""
+    for c: u32 in s.chars() {
+        if std.text.is_alphanumeric(std.text.Char(c)) { kept.push_scalar(c) }
+    }
+    canon.text.lower(kept)
+}
+
+/// Trim a performer credit and audiobook release junk from the end of a cleaned segment.
+priv fn trim_book_junk(move s: str) -> str {
+    let t = canon.text.replace_all(NARRATOR, move s, "")
+    let tokens = canon.text.words(t)
+    while tokens.len() > 0 && canon.text.is_match(BOOK_JUNK, tokens[tokens.len() - 1]) {
+        tokens.truncate(tokens.len() - 1)
+    }
+    canon.text.trim_bytes_of(canon.text.join_views(tokens, " "), b" ,").to_owned()
+}
+
+priv fn starts_upper(word: str) -> bool {
+    if word.is_empty() { return false }
+    let c = std.text.decode_char(word, 0).c
+    std.text.lower_char(c) != c && std.text.upper_char(c) == c
+}
+
+priv fn has_digit(word: str) -> bool {
+    let bytes: [u8] = word
+    for b in bytes {
+        if std.text.is_ascii_digit(b) { return true }
+    }
+    false
+}
+
+/// How name-shaped a segment is, 0 meaning "not a person". Two words score best, and a given name
+/// the dictionary knows adds to that.
+priv fn author_score(seg: str, mut names: canon.names.Names) -> u64 {
+    let tokens = canon.text.words(seg)
+    let n = tokens.len()
+    if n == 0 || n > 4 { return 0 }
+    for t in tokens {
+        if has_digit(t) || canon.text.is_one_of(t, TITLE_WORDS) { return 0 }
+    }
+    for t in tokens {
+        if !starts_upper(t) && !canon.text.is_one_of(t, PARTICLES) { return 0 }
+    }
+    let shape: u64 = match n { 2 => 4, 3 => 3, 4 => 2, _ => 1 }
+    let known = names.knows(tokens[0])
+    // A lone word has no shape evidence, so only the dictionary can make it a person.
+    if n == 1 && !known { return 0 }
+    if known { shape + 2 } else { shape }
+}
+
+@derive(Eq, Ord)
+pub struct Series { pub name: str, pub num: u64 }
+
+/// Read a "Name NN" or "Name, Book N" segment as a series and its number.
+priv fn as_series(seg: str) -> Option<Series> {
+    let caps = canon.text.captures(SERIES_KEYWORD, seg)
+    if caps.is_none() { caps = canon.text.captures(SERIES_BARE, seg) }
+    let .Some(c) = caps else { return .None }
+    let name = canon.text.group(c, "name", seg) ?? ""
+    let num = canon.text.group(c, "num", seg) ?? ""
+    try {
+        Option.Some(Series { name: canon.text.trim(name).to_owned(), num: std.text.parse_u64(num)? })
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// One audiobook file: a title, plus an author and series when they could be told apart from it.
+pub struct BookItem {
+    pub path: str
+    pub title: str
+    pub author: Option<str>
+    pub series: Option<Series>
+    pub ext: str
+    pub confidence: canon.parse.Confidence
+}
+
+/// "Author - Series NN - Title.ext", without either leading segment when it wasn't found.
+pub fn BookItem.target(b: BookItem) -> str {
+    let out = ""
+    if b.author is .Some(a) {
+        out.push(a)
+        out.push(" - ")
+    }
+    if b.series is .Some(s) {
+        out.push(s.name)
+        out.push(if s.num < 10 { " 0" } else { " " })
+        out.push_u64(s.num)
+        out.push(" - ")
+    }
+    out.push(b.title)
+    out.push(b.ext)
+    out
+}
+
+/// Apply a hand-typed author. A segment of the title that *is* that author is dropped, or the name
+/// would be spelled twice; the title is never emptied out entirely.
+pub fn BookItem.set_author(mut b: BookItem, name: str) {
+    let author = canon.parse.safe(name)
+    let key = squash(author)
+    if !key.is_empty() {
+        let kept = [seg.clone() for seg in b.title.split(" - ") if squash(seg) != key]
+        if kept.len() > 0 { b.title = std.text.join(kept, " - ") }
+    }
+    b.author = if author.is_empty() { .None } else { .Some(author) }
+    b.confidence = .High
+}
+
+/// The segments of a stem, cleaned, without the ones that were nothing but junk.
+priv fn split_segments(stem: str) -> Vec<str> {
+    // A dotted or underscored name has no spaces to split on, so flatten those first.
+    let flat = stem.replace_ascii_byte('_', ' ')
+    if !flat.contains(" ") { flat = flat.replace_ascii_byte('.', ' ') }
+    let out: Vec<str> = []
+    let at: u64 = 0
+    if canon.parse.DASHES is .Some(re) {
+        for hit in regex.find_all(re, flat).view_of() {
+            let seg = trim_book_junk(canon.parse.clean(flat[at..hit.lo]))
+            if !seg.is_empty() { out.push(seg) }
+            at = hit.hi
+        }
+    }
+    let seg = trim_book_junk(canon.parse.clean(flat[at..]))
+    if !seg.is_empty() { out.push(seg) }
+    out
+}
+
+/// The first bracketed series: "(Mistborn, Book 1)" is one, "(Unabridged)" and "(2021)" aren't.
+priv fn bracketed_series(stem: str) -> Option<Series> {
+    let .Some(re) = BRACKETED else { return .None }
+    for caps in re.captures_all(stem) {
+        let .Some(g) = caps.get(1) else { continue }
+        let series = as_series(canon.parse.clean(stem[g.lo..g.hi]))
+        if series.is_some() { return series }
+    }
+    .None
+}
+
+/// Take "... by Brandon Sanderson" out of `segments`, wherever it appears.
+priv fn take_credit(mut segments: Vec<str>, mut names: canon.names.Names) -> Option<str> {
+    for i in 0..segments.len() {
+        let .Some(caps) = canon.text.captures(BY_AUTHOR, segments[i]) else { continue }
+        let author = canon.text.trim(canon.text.group(caps, "author", segments[i]) ?? "").to_owned()
+        if author_score(author, mut names) == 0 { continue }
+        let rest = canon.text.trim(canon.text.group(caps, "rest", segments[i]) ?? "").to_owned()
+        if rest.is_empty() {
+            let _ = try segments.remove(i)
+        } else {
+            segments[i] = rest
+        }
+        return .Some(author)
+    }
+    .None
+}
+
+/// Take "Sanderson, Brandon" out of `segments`, reordered.
+priv fn take_surname_first(mut segments: Vec<str>, mut names: canon.names.Names) -> Option<str> {
+    for i in 0..segments.len() {
+        let .Some(caps) = canon.text.captures(SURNAME_FIRST, segments[i]) else { continue }
+        let last = canon.text.group(caps, "last", segments[i]) ?? ""
+        let first = canon.text.group(caps, "first", segments[i]) ?? ""
+        let name = "${canon.text.trim(first)} ${canon.text.trim(last)}"
+        if author_score(name, mut names) == 0 { continue }
+        let _ = try segments.remove(i)
+        return .Some(name)
+    }
+    .None
+}
+
+/// Split one path into author, series and title. `.None` if no title text survives cleaning.
+pub fn parse(path: str, mut names: canon.names.Names) -> Option<BookItem> {
+    let base = canon.text.base_name(path)
+    let stem = canon.text.stem(base)
+    // Brackets are read for a series before `clean` deletes them.
+    let series = bracketed_series(stem)
+    let segments = split_segments(stem)
+
+    let author = take_credit(mut segments, mut names)
+    if author.is_none() { author = take_surname_first(mut segments, mut names) }
+
+    // Otherwise the author is whichever segment looks most like a person, not only the two ends:
+    // "Series - Author - Title" is a real convention.
+    let confidence: canon.parse.Confidence = .High
+    if author.is_none() {
+        let best: u64 = 0
+        let best_at: u64 = 0
+        let ties: u64 = 0
+        if segments.len() > 1 {
+            for i in 0..segments.len() {
+                let score = author_score(segments[i], mut names)
+                if score > best {
+                    best = score
+                    best_at = i
+                    ties = 1
+                } else if score == best {
+                    ties += 1
+                }
+            }
+        }
+        if best == 0 {
+            confidence = .Low
+        } else {
+            // On a tie, convention says the author leads; nothing corroborates it, so say so.
+            if ties > 1 { confidence = .Medium }
+            author = (try segments.remove(best_at)).ok()
+        }
+    }
+
+    // Any segment but the last may be the series; the last one standing is always the title.
+    if series.is_none() && segments.len() > 1 {
+        for i in 0..segments.len() - 1 {
+            series = as_series(segments[i])
+            if series.is_some() {
+                let _ = try segments.remove(i)
+                break
+            }
+        }
+    }
+
+    let title = canon.parse.safe(std.text.join(segments, " - "))
+    if title.is_empty() { return .None }
+    .Some(BookItem { path: path.clone(), title, author, series, ext: canon.text.extension(base), confidence })
+}
+
+/// Every file resolved on its own, plus whatever couldn't be parsed.
+pub struct BookPlan {
+    pub items: Vec<BookItem>
+    pub skipped: Vec<canon.parse.Skip>
+}
+
+/// Resolve every file in one audiobooks directory into a `BookPlan`.
+pub fn plan_books(paths: Vec<str>) -> BookPlan {
+    let names = canon.names.Names.new()
+    let items: Vec<BookItem> = []
+    let skipped: Vec<canon.parse.Skip> = []
+    for path in paths {
+        match move parse(path, mut names) {
+            .Some(item) => items.push(item),
+            .None => skipped.push(canon.parse.Skip { base: canon.text.base_name(path).to_owned(), why: "no usable title" }),
+        }
+    }
+    items.sort_by { a, b => a.author.cmp(b.author).then(a.series.cmp(b.series)).then(a.title.cmp(b.title)) }
+    BookPlan { items, skipped }
+}
+
+test "every pattern compiled" {
+    assert BRACKETED.is_some() && SURNAME_FIRST.is_some() && BY_AUTHOR.is_some() && NARRATOR.is_some()
+    assert SERIES_KEYWORD.is_some() && SERIES_BARE.is_some() && BOOK_JUNK.is_some()
+}

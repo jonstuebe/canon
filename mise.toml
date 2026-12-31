@@ -1,0 +1,23 @@
+[tools]
+blood = "0.0.25"
+
+[tasks.dict]
+description = "Download the name dictionary and generate names_dict.blood"
+run = "./gen_dict.sh"
+sources = ["gen_dict.sh"]
+outputs = ["names_dict.blood"]
+
+[tasks.test]
+description = "Check, lint and test"
+depends = ["dict"]
+run = ["blood check", "blood lint", "blood test"]
+
+[tasks.build]
+description = "Build the release binary, ./canon"
+depends = ["dict"]
+run = "blood build -o canon"
+
+[tasks.install]
+description = "Release: test, build, and install to ~/.local/bin"
+depends = ["test", "build"]
+run = 'mkdir -p "$HOME/.local/bin" && install -m 755 canon "$HOME/.local/bin/canon"'

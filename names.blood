@@ -1,0 +1,42 @@
+/// The dictionary of given names, parsed on the first lookup.
+namespace canon.names
+
+/// Holds nothing until `knows` is first called, so `shows` and `movies` never pay for it.
+pub struct Names { priv known: Option<Set<str>> }
+
+pub fn Names.new() -> Names { Names { known: .None } }
+
+/// Every name in `dict`, in lowercase. A line is a gender mark, a name and frequency columns;
+/// `#` starts a comment.
+priv fn load(dict: str) -> Set<str> {
+    let known = Set.new<str>()
+    let at: u64 = 0
+    while at < dict.len() {
+        let end = dict.find_from("\n", at) ?? dict.len()
+        let line: view str = dict[at..end]
+        at = end + 1
+        if line.starts_with("#") { continue }
+        let mark = std.text.next_word(line, 0)
+        let name = std.text.next_word(line, mark.1)
+        if name.0 == name.1 { continue }
+        let word: str = line[name.0..name.1].clone()
+        let _ = known.insert(canon.text.lower(word))
+    }
+    known
+}
+
+/// Whether `word` is a given name the dictionary knows.
+///
+/// Positive evidence ONLY: coverage is uneven across cultures, so a miss means "no information",
+/// not "not a person".
+pub fn Names.knows(mut n: Names, word: str) -> bool {
+    if n.known.is_none() { n.known = .Some(load(DICT)) }
+    let .Some(known) = n.known else { return false }
+    known.contains(canon.text.lower(word))
+}
+
+test "a dictionary line gives its name, and a comment gives nothing" {
+    let known = load("# M  Header\nM  Neal    4\n?F Åsa  1\n\n=  Abe Abraham\nM\n")
+    assert known.len() == 3
+    assert known.contains("neal") && known.contains("åsa") && known.contains("abe")
+}

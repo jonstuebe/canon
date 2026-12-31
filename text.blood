@@ -1,0 +1,196 @@
+/// Text and path helpers shared by the three parsers.
+///
+/// `std.text` splits and trims ASCII whitespace only, and lowercases one scalar to one. These use
+/// the full Unicode forms.
+namespace canon.text
+
+/// Replaces every match of `pattern` in `s` with `with`, taken literally.
+pub fn replace_all(pattern: Option<regex.Matcher>, move s: str, with: str) -> str {
+    let .Some(re) = pattern else { return s }
+    let hits = regex.find_all(re, s)
+    if hits.len() == 0 { return s }
+    let out = std.text.with_capacity(s.len())
+    let at: u64 = 0
+    for hit in hits.view_of() {
+        out.push(s[at..hit.lo])
+        out.push(with)
+        at = hit.hi
+    }
+    out.push(s[at..])
+    out
+}
+
+/// Replaces every match of `pattern` with its first two groups run together: `H.264` -> `H264`.
+pub fn join_groups(pattern: Option<regex.Matcher>, move s: str) -> str {
+    let .Some(re) = pattern else { return s }
+    let hits = re.captures_all(s)
+    if hits.len() == 0 { return s }
+    let out = std.text.with_capacity(s.len())
+    let at: u64 = 0
+    for hit in hits {
+        let .Some(whole) = hit.get(0) else { continue }
+        out.push(s[at..whole.lo])
+        if hit.get(1) is .Some(g) { out.push(s[g.lo..g.hi]) }
+        if hit.get(2) is .Some(g) { out.push(s[g.lo..g.hi]) }
+        at = whole.hi
+    }
+    out.push(s[at..])
+    out
+}
+
+/// Whether `pattern` matches anywhere in `s`.
+pub fn is_match(pattern: Option<regex.Matcher>, s: str) -> bool {
+    let .Some(re) = pattern else { return false }
+    regex.is_match(re, s)
+}
+
+/// The first match of `pattern` in `s`, with its groups.
+pub fn captures(pattern: Option<regex.Matcher>, s: str) -> Option<regex.Captures> {
+    let .Some(re) = pattern else { return .None }
+    re.captures(s)
+}
+
+/// The text of the named group, or `.None` when it took no part in the match.
+pub fn group(caps: regex.Captures, name: str, s: str) -> Option<str> {
+    let .Some(g) = caps.name(name) else { return .None }
+    .Some(s[g.lo..g.hi].clone())
+}
+
+/// Whether every byte is one the ASCII-only `std.text` functions treat as Unicode would.
+priv fn is_plain(s: str) -> bool {
+    let bytes: [u8] = s
+    for b in bytes {
+        if b >= 128 || b == 11 { return false }
+    }
+    true
+}
+
+/// The words of `s`, split on Unicode whitespace.
+pub fn words(s: view str) -> Vec<view str> {
+    if is_plain(s) { return std.text.words_views(s) }
+    let out: Vec<view str> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let next = at + d.len
+        if std.text.is_whitespace(d.c) {
+            if at > start {
+                let word: view str = s[start..at]
+                out.push(word)
+            }
+            start = next
+        }
+        at = next
+    }
+    if at > start {
+        let word: view str = s[start..at]
+        out.push(word)
+    }
+    out
+}
+
+/// `s` without Unicode whitespace at either end.
+pub fn trim(s: str) -> view str {
+    if is_plain(s) { return std.text.trim_view(s) }
+    let from: u64 = 0
+    while from < s.len() {
+        let d = std.text.decode_char(s, from)
+        if !std.text.is_whitespace(d.c) { break }
+        from += d.len
+    }
+    let to = s.len()
+    while to > from {
+        let prev = std.text.char_start_before(s, to)
+        if !std.text.is_whitespace(std.text.decode_char(s, prev).c) { break }
+        to = prev
+    }
+    s[from..to]
+}
+
+priv fn has_byte(set: [u8], b: u8) -> bool {
+    for x in set {
+        if x == b { return true }
+    }
+    false
+}
+
+/// `s` without any of the ASCII bytes in `cut` at either end.
+pub fn trim_bytes_of(s: str, cut: [u8]) -> view str {
+    let bytes: [u8] = s
+    let from: u64 = 0
+    while from < bytes.len() && has_byte(cut, bytes[from]) { from += 1 }
+    let to = bytes.len()
+    while to > from && has_byte(cut, bytes[to - 1]) { to -= 1 }
+    s[from..to]
+}
+
+/// `s` in lowercase. `İ` becomes `i` and a combining dot, which `std.text.lower` drops.
+pub fn lower(s: str) -> str {
+    if std.text.is_ascii(s) { return std.text.ascii_lower_str(s) }
+    std.text.lower(s.replace("İ", "i\u{307}"))
+}
+
+/// Whether `word`, in lowercase, is one of `set`.
+pub fn is_one_of(word: str, set: [str]) -> bool {
+    let low = lower(word)
+    for x in set {
+        if x == low { return true }
+    }
+    false
+}
+
+pub fn join_views(parts: Vec<view str>, sep: str) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(sep) }
+        out.push(parts[i])
+    }
+    out
+}
+
+/// The last component of a path.
+pub fn base_name(path: str) -> view str {
+    let bytes: [u8] = path
+    let to = bytes.len()
+    while to > 0 && bytes[to - 1] == '/' { to -= 1 }
+    let from = to
+    while from > 0 && bytes[from - 1] != '/' { from -= 1 }
+    path[from..to]
+}
+
+/// The path without its last component: `""` for a bare name.
+pub fn parent(path: str) -> view str {
+    let bytes: [u8] = path
+    let to = bytes.len()
+    while to > 0 && bytes[to - 1] == '/' { to -= 1 }
+    while to > 0 && bytes[to - 1] != '/' { to -= 1 }
+    if to > 1 { path[0..to - 1] } else { path[0..to] }
+}
+
+pub fn join_path(dir: str, name: str) -> str {
+    if dir.is_empty() || dir.ends_with("/") { "$dir$name" } else { "$dir/$name" }
+}
+
+/// Where the extension's dot sits in a file name. A leading dot starts a hidden file, not one.
+priv fn dot_at(name: str) -> Option<u64> {
+    let bytes: [u8] = name
+    let i = bytes.len()
+    while i > 1 {
+        i -= 1
+        if bytes[i] == '.' { return .Some(i) }
+    }
+    .None
+}
+
+/// A file name without its extension.
+pub fn stem(name: str) -> view str {
+    if dot_at(name) is .Some(i) { name[0..i] } else { name[0..] }
+}
+
+/// A file name's extension in lowercase, with its dot, or `""`.
+pub fn extension(name: str) -> str {
+    let .Some(i) = dot_at(name) else { return "" }
+    let ext: str = name[i..].clone()
+    lower(ext)
+}

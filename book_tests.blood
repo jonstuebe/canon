@@ -1,0 +1,283 @@
+/// Audiobooks: authors, series and titles.
+namespace canon.book
+
+priv fn plan(files: Vec<str>) -> BookPlan { plan_books(["/books/$f" for f in files]) }
+
+priv fn targets(p: BookPlan) -> Vec<str> { [i.target() for i in p.items] }
+
+priv fn one(file: str) -> str { targets(plan([file.clone()])).get(0) ?? "" }
+
+test "author series title is already canonical" {
+    assert one("Brandon Sanderson - Mistborn 01 - The Final Empire.m4b") == "Brandon Sanderson - Mistborn 01 - The Final Empire.m4b"
+}
+
+test "author then title drops the series segment" {
+    assert one("Andy Weir - Project Hail Mary.m4b") == "Andy Weir - Project Hail Mary.m4b"
+}
+
+test "title then author is reordered" {
+    assert one("Project Hail Mary - Andy Weir.m4b") == "Andy Weir - Project Hail Mary.m4b"
+}
+
+test "series first ordering is rearranged" {
+    assert one("Mistborn 01 - The Final Empire - Brandon Sanderson.m4b") == "Brandon Sanderson - Mistborn 01 - The Final Empire.m4b"
+}
+
+test "series number is zero padded" {
+    assert one("Brandon Sanderson - Mistborn 2 - The Well of Ascension.m4b") == "Brandon Sanderson - Mistborn 02 - The Well of Ascension.m4b"
+}
+
+test "surname comma first name is reordered" {
+    assert one("Sanderson, Brandon - Mistborn 01 - The Final Empire.m4b") == "Brandon Sanderson - Mistborn 01 - The Final Empire.m4b"
+}
+
+test "by author is extracted from a single segment" {
+    assert one("The Final Empire by Brandon Sanderson.m4b") == "Brandon Sanderson - The Final Empire.m4b"
+}
+
+test "by inside a title is not an author credit" {
+    let p = plan(["Gone by Midnight.m4b"])
+    assert targets(p) == ["Gone by Midnight.m4b"]
+    assert p.items[0].confidence == .Low
+}
+
+test "strong signal outranks position" {
+    assert one("Project Hail Mary by Andy Weir - Unabridged.m4b") == "Andy Weir - Project Hail Mary.m4b"
+}
+
+test "a leading article rules out a person" {
+    assert one("Brandon Sanderson - The Final Empire.m4b") == "Brandon Sanderson - The Final Empire.m4b"
+}
+
+test "a one word title is never the author" {
+    assert one("Andy Weir - Artemis.m4b") == "Andy Weir - Artemis.m4b"
+    assert one("Artemis - Andy Weir.m4b") == "Andy Weir - Artemis.m4b"
+}
+
+test "the shorter name shaped end wins" {
+    // Both ends are name-shaped; "Andy Weir" is more so than "Project Hail Mary".
+    assert one("Project Hail Mary - Andy Weir.m4b") == "Andy Weir - Project Hail Mary.m4b"
+}
+
+test "a known given name breaks an otherwise equal tie" {
+    // Both ends are two capitalised words, so shape alone can't separate
+    // them -- but "Neal" is a given name the dictionary knows and "Snow"
+    // isn't, which settles it.
+    let p = plan(["Snow Crash - Neal Stephenson.m4b"])
+    assert targets(p) == ["Neal Stephenson - Snow Crash.m4b"]
+    assert p.items[0].confidence == .High
+}
+
+test "the tie break works from either side" {
+    for (input, want) in [
+        ("Gone Girl - Gillian Flynn.m4b", "Gillian Flynn - Gone Girl.m4b"),
+        ("Dune Messiah - Frank Herbert.m4b", "Frank Herbert - Dune Messiah.m4b"),
+        ("Atomic Habits - James Clear.m4b", "James Clear - Atomic Habits.m4b"),
+        ("Dark Matter - Blake Crouch.m4b", "Blake Crouch - Dark Matter.m4b"),
+        ("Jurassic Park - Michael Crichton.m4b", "Michael Crichton - Jurassic Park.m4b"),
+        ("Michael Crichton - Jurassic Park.m4b", "Michael Crichton - Jurassic Park.m4b"),
+    ] {
+        assert one(input) == want
+    }
+}
+
+test "two recognised names stay undecidable at medium" {
+    // "Storm" is itself a given name, so the dictionary can't separate these
+    // either. Convention wins, but the line is marked rather than asserted.
+    let p = plan(["Storm Front - Jim Butcher.m4b"])
+    assert targets(p) == ["Storm Front - Jim Butcher.m4b"]
+    assert p.items[0].confidence == .Medium
+}
+
+test "a mononym author is recognised by the dictionary" {
+    assert one("Homer - The Odyssey.m4b") == "Homer - The Odyssey.m4b"
+}
+
+test "a mononym always loses to a full name" {
+    // "Artemis" is a given name, but it is the title here.
+    assert one("Artemis - Andy Weir.m4b") == "Andy Weir - Artemis.m4b"
+    assert one("Andy Weir - Artemis.m4b") == "Andy Weir - Artemis.m4b"
+}
+
+test "an unknown mononym is not promoted to author" {
+    // Neither end is name-shaped: "Xyzzy" is an unrecognised single word and
+    // "The Odyssey" opens with an article.
+    let p = plan(["Xyzzy - The Odyssey.m4b"])
+    assert p.items[0].author.is_none()
+    assert p.items[0].confidence == .Low
+}
+
+test "a lowercase particle does not disqualify a name" {
+    assert one("Rebecca - Daphne du Maurier.m4b") == "Daphne du Maurier - Rebecca.m4b"
+    assert one("Ludwig van Beethoven - Some Memoir.m4b") == "Ludwig van Beethoven - Some Memoir.m4b"
+}
+
+test "an unrecognised name is never demoted" {
+    // The dictionary is positive evidence only: a name it doesn't know still
+    // wins on shape, and still comes back high.
+    let p = plan(["Qwertyu Asdfghj - The Long Title.m4b"])
+    assert targets(p) == ["Qwertyu Asdfghj - The Long Title.m4b"]
+    assert p.items[0].confidence == .High
+}
+
+test "initials survive as a name" {
+    assert one("J.R.R. Tolkien - The Hobbit.m4b") == "J R R Tolkien - The Hobbit.m4b"
+}
+
+test "no separator at all is low confidence title only" {
+    let p = plan(["Project Hail Mary.m4b"])
+    assert targets(p) == ["Project Hail Mary.m4b"]
+    assert p.items[0].confidence == .Low
+    assert p.items[0].author.is_none()
+}
+
+test "bracketed series is lifted out" {
+    assert one("Brandon Sanderson - The Final Empire (Mistborn, Book 1).m4b") == "Brandon Sanderson - Mistborn 01 - The Final Empire.m4b"
+}
+
+test "bracketed series without a keyword still reads" {
+    assert one("Brandon Sanderson - The Final Empire [Mistborn 01].m4b") == "Brandon Sanderson - Mistborn 01 - The Final Empire.m4b"
+}
+
+test "a bracketed year is not a series" {
+    assert one("Andy Weir - Project Hail Mary (2021).m4b") == "Andy Weir - Project Hail Mary.m4b"
+}
+
+test "a three digit number in a title is not a series number" {
+    assert one("Ray Bradbury - Fahrenheit 451.m4b") == "Ray Bradbury - Fahrenheit 451.m4b"
+}
+
+test "a numeric title is not a series" {
+    assert one("George Orwell - 1984.m4b") == "George Orwell - 1984.m4b"
+}
+
+test "the last remaining segment is always the title" {
+    // "Catch 22" is series-shaped, but it is all the title there is.
+    assert one("Joseph Heller - Catch 22.m4b") == "Joseph Heller - Catch 22.m4b"
+}
+
+test "a keyword series carries three digits" {
+    assert one("Terry Pratchett - Discworld Book 100 - Some Title.m4b") == "Terry Pratchett - Discworld 100 - Some Title.m4b"
+}
+
+test "unabridged and bitrate tags are trimmed" {
+    assert one("Andy Weir - Project Hail Mary (Unabridged) 64kbps.m4b") == "Andy Weir - Project Hail Mary.m4b"
+}
+
+test "a narrator credit is dropped" {
+    assert one("Brandon Sanderson - The Final Empire, narrated by Michael Kramer.m4b") == "Brandon Sanderson - The Final Empire.m4b"
+}
+
+test "a trailing book word in a title survives" {
+    assert one("Rudyard Kipling - The Jungle Book.m4b") == "Rudyard Kipling - The Jungle Book.m4b"
+}
+
+test "dotted names are flattened and split" {
+    assert one("Brandon.Sanderson.-.The.Final.Empire.m4b") == "Brandon Sanderson - The Final Empire.m4b"
+}
+
+test "an intra word hyphen is not a separator" {
+    assert one("Jean-Luc Picard - Some Memoir.m4b") == "Jean-Luc Picard - Some Memoir.m4b"
+}
+
+test "the extension is lowercased and kept" {
+    assert one("Andy Weir - Artemis.M4B") == "Andy Weir - Artemis.m4b"
+}
+
+test "a file with no usable title is skipped" {
+    let p = plan(["(Unabridged).m4b"])
+    assert p.items.is_empty()
+    assert p.skipped.len() == 1
+}
+
+test "items are sorted by author then series" {
+    let p = plan([
+        "Brandon Sanderson - Mistborn 02 - The Well of Ascension.m4b",
+        "Andy Weir - Artemis.m4b",
+        "Brandon Sanderson - Mistborn 01 - The Final Empire.m4b",
+    ])
+    assert targets(p) == [
+            "Andy Weir - Artemis.m4b",
+            "Brandon Sanderson - Mistborn 01 - The Final Empire.m4b",
+            "Brandon Sanderson - Mistborn 02 - The Well of Ascension.m4b",
+        ]
+}
+
+test "a typed author is applied at high confidence" {
+    let p = plan(["Project Hail Mary.m4b"])
+    p.items[0].set_author("Andy Weir")
+    assert p.items[0].target() == "Andy Weir - Project Hail Mary.m4b"
+    assert p.items[0].confidence == .High
+}
+
+test "dictionary function words cannot pose as an author" {
+    // "So" and "The" are both in the name dictionary ("the" comes back
+    // MayBeFemale), so without the stoplist guard the title would outscore
+    // the real author and win the leading slot.
+    assert one("So Long - Douglas Adams.m4b") == "Douglas Adams - So Long.m4b"
+    assert one("The Stand - Stephen King.m4b") == "Stephen King - The Stand.m4b"
+}
+
+test "an unrecognised non western name still wins on shape" {
+    // Chimamanda, Yaa and Arundhati are absent from the dictionary. Because
+    // it is positive evidence only, shape alone still resolves these.
+    for (input, want) in [
+        ("Chimamanda Ngozi Adichie - Americanah.m4b", "Chimamanda Ngozi Adichie - Americanah.m4b"),
+        ("Yaa Gyasi - Homegoing.m4b", "Yaa Gyasi - Homegoing.m4b"),
+        ("Arundhati Roy - The God of Small Things.m4b", "Arundhati Roy - The God of Small Things.m4b"),
+    ] {
+        assert one(input) == want
+    }
+}
+
+test "an author in the middle is found" {
+    // "Series - Author - Title" is a real convention. Both ends open with an
+    // article here, so neither is name-shaped and only the middle is.
+    let p = plan(["The Chronicles of Narnia - C S Lewis - The Magician's Nephew.m4b"])
+    assert targets(p) == ["C S Lewis - The Chronicles of Narnia - The Magician's Nephew.m4b"]
+    assert p.items[0].confidence == .High
+    assert p.items[0].author == .Some("C S Lewis")
+}
+
+test "a middle author still yields the series" {
+    let p = plan(["The Chronicles of Narnia 01 - C S Lewis - The Magician's Nephew.m4b"])
+    assert targets(p) == ["C S Lewis - The Chronicles of Narnia 01 - The Magician's Nephew.m4b"]
+}
+
+test "a middle author beats a name shaped series segment" {
+    // "Stormlight Archive" is two capitalised words and so is name-shaped,
+    // but "Brandon Sanderson" scores higher on the dictionary.
+    assert one("Stormlight Archive - Brandon Sanderson - The Way of Kings.m4b") == "Brandon Sanderson - Stormlight Archive - The Way of Kings.m4b"
+}
+
+test "a typed author is removed from the title" {
+    // bell hooks styled her name in lowercase, so it fails the capitalisation
+    // test and the file comes back LOW with the author still in the title --
+    // exactly the situation where the user types a name that is already there.
+    let p = plan(["The Will to Change - bell hooks.m4b"])
+    assert p.items[0].confidence == .Low
+    assert p.items[0].title == "The Will to Change - bell hooks"
+    p.items[0].set_author("bell hooks")
+    assert p.items[0].target() == "bell hooks - The Will to Change.m4b"
+}
+
+test "a typed author matches the title despite spacing" {
+    // The user types "CS Lewis"; the file says "C S Lewis". Same name.
+    let names = canon.names.Names.new()
+    let path = "/books/The Chronicles of Narnia - The Magician's Nephew - C S Lewis.m4b"
+    let .Some(item) = parse(path, mut names) else {
+        assert false
+        return
+    }
+    item.title = "The Chronicles of Narnia - C S Lewis - The Magician's Nephew"
+    item.set_author("CS Lewis")
+    assert item.target() == "CS Lewis - The Chronicles of Narnia - The Magician's Nephew.m4b"
+}
+
+test "subtracting the author never empties the title" {
+    let p = plan(["Xyzzy - The Odyssey.m4b"])
+    let whole = p.items[0].title.clone()
+    p.items[0].set_author(whole)
+    assert !p.items[0].title.is_empty()
+}
+

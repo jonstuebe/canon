@@ -1,0 +1,85 @@
+/// Movie filenames: find the year, everything before it is the title.
+///
+/// Pure logic only. A port of `src/movie.rs`: every file is a different movie, so each is
+/// decided on its own.
+namespace canon.movie
+
+/// The last match wins: a release puts the real year right before the quality tags, after any
+/// number in the title itself ("Blade Runner 2049").
+priv const YEAR: Option<regex.Matcher> =
+    (try regex.Matcher.compile(r"\b(?:19|20)\d{2}\b", regex.CompileOptions {})).ok()
+
+/// One movie file: a title, and the release year if one was found.
+pub struct MovieItem {
+    pub path: str
+    pub title: str
+    pub year: Option<u64>
+    pub ext: str
+    pub confidence: canon.parse.Confidence
+}
+
+/// "Title (Year).ext", or "Title.ext" when no year was found.
+pub fn MovieItem.target(m: MovieItem) -> str {
+    match m.year {
+        .Some(y) => "${m.title} ($y)${m.ext}",
+        .None => "${m.title}${m.ext}",
+    }
+}
+
+/// Apply a hand-typed title. The detected year, if any, is kept.
+pub fn MovieItem.set_title(mut m: MovieItem, name: str) {
+    m.title = canon.parse.safe(name)
+    m.confidence = .High
+}
+
+/// Split one path around its year. `.None` if no title text survives cleaning.
+pub fn parse(path: str) -> Option<MovieItem> {
+    let base = canon.text.base_name(path)
+    let stem = canon.text.stem(base)
+    let title_end = stem.len()
+    let year: Option<u64> = .None
+    if YEAR is .Some(re) {
+        let hits = regex.find_all(re, stem)
+        if hits.len() > 0 {
+            let last = hits[hits.len() - 1]
+            title_end = last.lo
+            year = try { Option.Some(std.text.parse_u64(stem[last.lo..last.hi])?) } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+        }
+    }
+    let title = canon.parse.clean(stem[..title_end])
+    if title.is_empty() { return .None }
+    .Some(MovieItem {
+        path: path.clone(),
+        title,
+        year,
+        ext: canon.text.extension(base),
+        confidence: if year.is_some() { .High } else { .Low },
+    })
+}
+
+/// Every file resolved on its own, plus whatever couldn't be parsed.
+pub struct MoviePlan {
+    pub items: Vec<MovieItem>
+    pub skipped: Vec<canon.parse.Skip>
+}
+
+/// Resolve every file in one movies directory into a `MoviePlan`.
+pub fn plan_movies(paths: Vec<str>) -> MoviePlan {
+    let items: Vec<MovieItem> = []
+    let skipped: Vec<canon.parse.Skip> = []
+    for path in paths {
+        match move parse(path) {
+            .Some(item) => items.push(item),
+            .None => skipped.push(canon.parse.Skip { base: canon.text.base_name(path).to_owned(), why: "no usable title" }),
+        }
+    }
+    items.sort_by { a, b => a.title.cmp(b.title).then(a.year.cmp(b.year)) }
+    MoviePlan { items, skipped }
+}
+
+test "the year pattern compiled" {
+    assert YEAR.is_some()
+}

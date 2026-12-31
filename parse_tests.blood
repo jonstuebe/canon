@@ -1,0 +1,335 @@
+/// Shows: anchors, cleaning, decisions and documented gaps.
+namespace canon.parse
+
+priv fn ep(path: str) -> Episode {
+    let e = parse(path, "/")
+    assert e.is_some()
+    e ?? Episode { path: "", season: 0, episode: 0, ext: "", left: "", right: "", dir: "" }
+}
+
+priv fn plan(files: Vec<str>) -> Plan { plan_dir(files, "/") }
+
+test "anchor standard sxxeyy" {
+    let e = ep("/m/Show.S07E08.mkv")
+    assert (e.season, e.episode) == (7, 8)
+}
+
+test "anchor accepts every spelling" {
+    let cases: Vec<(str, u64, u64)> = [
+        ("/m/Show S07E08.mkv", 7, 8),
+        ("/m/Show.s07.e08.mkv", 7, 8),
+        ("/m/Show S7 E8.mkv", 7, 8),
+        ("/m/Show.7x08.mkv", 7, 8),
+        ("/m/Show 1x02.mkv", 1, 2),
+        ("/m/Show - Season 2 Episode 5.mkv", 2, 5),
+        ("/m/Show season 12 episode 3.mkv", 12, 3),
+        ("/m/Show s01e02.mkv", 1, 2),
+        ("/m/Show S01_E02.mkv", 1, 2),
+        ("/m/Show S01-E02.mkv", 1, 2),
+    ]
+    for (name, season, episode) in cases {
+        let e = ep(name)
+        assert e.season == season && e.episode == episode
+    }
+}
+
+test "anchor pads and preserves numbers" {
+    let e = ep("/m/24.S1E1.mkv")
+    assert e.target_with(e.left) == "24 S01E01.mkv"
+    let e = ep("/m/Show S00E01.mkv")
+    assert e.target_with(e.left) == "Show S00E01.mkv"
+    let e = ep("/m/Show S01E100.mkv")
+    assert e.target_with(e.left) == "Show S01E100.mkv"
+    let e = ep("/m/Show S12E345.mkv")
+    assert e.target_with(e.left) == "Show S12E345.mkv"
+}
+
+test "anchor absent returns none" {
+    for name in [
+        "/m/Some Movie 2019 1080p.mkv",
+        "/m/The Daily Show 2024.03.14.mkv",  // date-based, documented gap
+        "/m/Show Name - 043 [1080p].mkv",    // anime absolute numbering, documented gap
+        "/m/vacation-photo.jpg",
+        "/m/.hidden",
+        "/m/",
+    ] {
+        assert parse(name, "/").is_none()
+    }
+}
+
+test "anchor is not confused by lookalikes" {
+    // x264 / x265 must not read as the NxNN form, and resolutions are not anchors.
+    assert parse("/m/Movie.1080p.x264-GRP.mkv", "/").is_none()
+    assert parse("/m/Movie.720p.h264.mkv", "/").is_none()
+    // A bare year is not a season/episode.
+    assert parse("/m/Movie 2019.mkv", "/").is_none()
+}
+
+test "anchor requires clean boundaries" {
+    // Glued to surrounding alphanumerics, this is not an anchor.
+    assert parse("/m/PASSWORDS01E02X.mkv", "/").is_none()
+    // But punctuation on either side is fine.
+    assert (ep("/m/Show.S01E02.mkv").season, ep("/m/Show.S01E02.mkv").episode) == (1, 2)
+}
+
+test "clean strips bracketed asides" {
+    assert clean("The Big Bang Theory (Kaley Cuoco)") == "The Big Bang Theory"
+    assert clean("[HorribleSubs] Show Name") == "Show Name"
+    assert clean("Doctor Who (2005)") == "Doctor Who"
+    assert clean("Show {2007} [x264]") == "Show"
+}
+
+test "clean strips tracker domains" {
+    assert clean("www.Torrenting.com - Severance") == "Severance"
+    assert clean("rarbg.to Show Name") == "Show Name"
+}
+
+test "clean normalises separators" {
+    assert clean("Breaking.Bad") == "Breaking Bad"
+    assert clean("Breaking_Bad") == "Breaking Bad"
+    assert clean("Law & Order- SVU") == "Law & Order SVU"
+    // Separator dashes go; hyphens inside a title stay.
+    assert clean("Show - Name") == "Show Name"
+    assert clean("Show -Name") == "Show Name"
+    assert clean("Show--Name") == "Show Name"
+    assert clean("X-Men") == "X-Men"
+    assert clean("Kolchak- The Night Stalker") == "Kolchak The Night Stalker"
+    assert clean("Show   Name") == "Show Name"
+}
+
+test "clean trims release metadata from the end" {
+    assert clean("Severance 2160p HDR AMZN WEB-DL") == "Severance"
+    assert clean("Show 1080p H.264") == "Show"
+    assert clean("Show 720p Blu-ray DTS-HD x265") == "Show"
+    assert clean("Show HDTV XviD") == "Show"
+    assert clean("Show WEBRip AAC5 10bit") == "Show"
+}
+
+test "clean strips scene release group suffix" {
+    assert clean("Ozymandias.1080p.WEB-DL.x264-GROUP") == "Ozymandias"
+    assert clean("Show.720p.HDTV.x264-FQM") == "Show"
+    // ...but only on dot-delimited scene names. A hyphenated title must survive,
+    // with or without surrounding spaces.
+    assert clean("Spider-Man") == "Spider-Man"
+    assert clean("Marvel's Spider-Man") == "Marvel's Spider-Man"
+    assert clean("Ratched-") == "Ratched"
+    // A dotted title whose last token is a real word is the unavoidable cost:
+    // "It's.Always.Sunny-FQM" cannot be told from "Show.x264-FQM".
+    assert clean("Show.1080p.WEBRip-NTb") == "Show"
+}
+
+test "clean trims only the trailing end" {
+    // This is what protects real title words that collide with junk tokens.
+    assert clean("The Office US") == "The Office US"
+    assert clean("Law & Order SVU") == "Law & Order SVU"
+    assert clean("Max") == "Max"
+    assert clean("Web Therapy") == "Web Therapy"
+    // Leading junk survives when a real word follows it -- a documented gap.
+    assert clean("HDTV Some Show") == "HDTV Some Show"
+    // ...but a side that is nothing but junk collapses to empty.
+    assert clean("HDTV") == ""
+    assert clean("[SubsPlease]") == ""
+    assert clean("1080p WEB-DL x264") == ""
+}
+
+test "clean handles unicode and empty input" {
+    assert clean("") == ""
+    assert clean("   ") == ""
+    assert clean("Pokémon") == "Pokémon"
+    assert clean("Show – Name") == "Show Name" // en dash
+    assert clean("Show — Name") == "Show Name" // em dash
+    assert clean("Æon Flux") == "Æon Flux"
+    assert clean("日本のショー") == "日本のショー"
+}
+
+test "extension is lowercased and preserved" {
+    assert ep("/m/Show S01E01.MKV").ext == ".mkv"
+    assert ep("/m/Show S01E01.Mp4").ext == ".mp4"
+    assert ep("/m/Show S01E01.avi").ext == ".avi"
+    assert ep("/m/Show S01E01").ext == "" // no extension at all
+}
+
+test "extension absent still renames" {
+    let e = ep("/m/Show S01E01")
+    assert e.target_with(e.left) == "Show S01E01"
+}
+
+test "candidates are taken from both sides" {
+    let e = ep("/media/Breaking.Bad.S05E14.Ozymandias.1080p.WEB-DL.x264-GROUP.mkv")
+    assert e.left == "Breaking Bad"
+    assert e.right == "Ozymandias"
+    assert e.dir == "media"
+}
+
+test "dir candidate comes from the parent folder" {
+    assert ep("/Volumes/Media/Severance/S02E05 - Cold Harbor.mkv").dir == "Severance"
+    assert ep("/Volumes/Media/The.Wire/S03E07.mkv").dir == "The Wire"
+}
+
+test "dir candidate strips a trailing season marker" {
+    assert ep("/Volumes/Media/Breaking Bad Season 5/S05E14.mkv").dir == "Breaking Bad"
+    assert ep("/Volumes/Media/Breaking.Bad.S05/S05E14.mkv").dir == "Breaking Bad"
+}
+
+test "show name before the anchor" {
+    for (file, want) in [
+        ("/m/The Big Bang Theory (Kaley Cuoco) S07E08 1080p H.264 (moviesbyrizzo upload).mp4", "The Big Bang Theory S07E08.mp4"),
+        ("/m/Breaking.Bad.S05E14.Ozymandias.1080p.WEB-DL.x264-GROUP.mkv", "Breaking Bad S05E14.mkv"),
+        ("/m/its.always.sunny.in.philadelphia.7x03.HDTV.XviD-FQM.avi", "its always sunny in philadelphia S07E03.avi"),
+        ("/m/The.Office.US.S03E10.720p.BluRay.x265-RARBG.mp4", "The Office US S03E10.mp4"),
+        ("/m/Doctor Who (2005) S11E01 1080p.mkv", "Doctor Who S11E01.mkv"),
+        ("/m/24.S1E1.mkv", "24 S01E01.mkv"),
+        ("/m/Law & Order- SVU S22E03 WEBRip.mp4", "Law & Order SVU S22E03.mp4"),
+        ("/m/The Wire S03E07 Back Burners 720p Blu-ray DTS-HD x265.mkv", "The Wire S03E07.mkv"),
+        ("/m/Severance - Season 2 Episode 5 - 2160p HDR AMZN WEB-DL.mp4", "Severance S02E05.mp4"),
+    ] {
+        let p = plan([file.clone()])
+        assert p.targets()[0].name == want
+    }
+}
+
+test "show name after the anchor when left is junk" {
+    for (file, want) in [
+        ("/m/[SubsPlease] S01E02 - Frieren [1080p][A1B2].mkv", "Frieren S01E02.mkv"),
+        ("/m/www.Torrenting.com - S02E05 - Severance - 2160p HDR AMZN WEB-DL.mp4", "Severance S02E05.mp4"),
+        ("/m/S07E08 - The Big Bang Theory 1080p H.264 (moviesbyrizzo upload).mp4", "The Big Bang Theory S07E08.mp4"),
+    ] {
+        let p = plan([file.clone()])
+        assert p.targets()[0].name == want
+    }
+}
+
+test "batch consensus picks the repeating side" {
+    // Episode title before the anchor, show name after it. Only the repetition
+    // across the directory reveals which is which.
+    let p = plan([
+        "/m/Ozymandias.S05E14.Breaking.Bad.1080p.mkv",
+        "/m/Granite.State.S05E15.Breaking.Bad.1080p.mkv",
+        "/m/Felina.S05E16.Breaking.Bad.1080p.mkv",
+    ])
+    assert p.name == "Breaking Bad"
+    let t = p.targets()
+    assert t[0].path == "/m/Ozymandias.S05E14.Breaking.Bad.1080p.mkv"
+    assert t[0].name == "Breaking Bad S05E14.mkv"
+    assert t[2].path == "/m/Felina.S05E16.Breaking.Bad.1080p.mkv"
+    assert t[2].name == "Breaking Bad S05E16.mkv"
+}
+
+test "a single file cannot resolve that ambiguity" {
+    // Alone, the same filename defaults to the left side and gets it wrong.
+    // This is the case the confirm step exists to catch.
+    let p = plan(["/m/Ozymandias.S05E14.Breaking.Bad.1080p.mkv"])
+    assert p.name == "Ozymandias"
+    assert p.confidence == .Medium
+}
+
+test "repeating left side is not overruled by a repeating right side" {
+    // Both repeat: left must win, or a re-released season would flip.
+    let p = plan([
+        "/m/Breaking.Bad.S05E14.1080p.WEBDL.mkv",
+        "/m/Breaking.Bad.S05E15.1080p.WEBDL.mkv",
+    ])
+    assert p.name == "Breaking Bad"
+}
+
+test "confidence reflects how much evidence there was" {
+    // Repeated across every file in the directory -> high.
+    let p = plan(["/m/Show.S01E01.1080p.mkv", "/m/Show.S01E02.1080p.mkv"])
+    assert p.confidence == .High
+
+    // A lone file with only one viable side -> medium.
+    let p = plan(["/m/Show.S01E01.1080p.mkv"])
+    assert p.confidence == .Medium
+
+    // Name after the anchor that never repeats -> low, because it is
+    // indistinguishable from an episode title.
+    let p = plan(["/m/Severance/S02E05 - Cold Harbor 1080p.mkv"])
+    assert p.confidence == .Low
+    assert p.name == "Cold Harbor"
+}
+
+test "no candidate on either side falls back to the directory name" {
+    let p = plan(["/Volumes/Media/Severance/S02E05 1080p WEBRip.mkv"])
+    assert p.name == "Severance"
+    assert p.confidence == .Medium
+}
+
+test "safe removes characters filesystems reject" {
+    assert safe("Show/Name") == "ShowName"
+    assert safe("Show: The Return") == "Show The Return"
+    assert safe("a\\b*c?d\"e<f>g|h") == "abcdefgh"
+    assert safe("  padded  ") == "padded"
+    assert safe("tab\there") == "tabhere"
+}
+
+test "plan sorts by episode and applies one name to every file" {
+    let p = plan([
+        "/m/Show.S01E03.1080p.mkv",
+        "/m/Show.S01E01.1080p.mkv",
+        "/m/Show.S01E02.1080p.mkv",
+    ])
+    assert [e.episode for e in p.episodes] == [1, 2, 3]
+    let targets = p.targets()
+    assert targets[0].name == "Show S01E01.mkv"
+    assert targets[1].name == "Show S01E02.mkv"
+    assert targets[2].name == "Show S01E03.mkv"
+}
+
+test "plan reports skips without dropping them silently" {
+    let p = plan(["/m/Show.S01E01.mkv", "/m/Some Movie 2019.mkv"])
+    assert p.episodes.len() == 1
+    assert p.skipped.len() == 1
+    assert p.skipped[0].base == "Some Movie 2019.mkv"
+    assert p.skipped[0].why.contains("anchor")
+}
+
+test "plan season is single when every file agrees" {
+    let p = plan(["/m/Show.S05E01.mkv", "/m/Show.S05E02.mkv"])
+    assert p.season == Season.Single(5)
+}
+
+test "plan season varies when files disagree" {
+    let p = plan(["/m/Show.S04E10.mkv", "/m/Show.S05E01.mkv"])
+    assert p.season == Season.Varies(4, 5)
+}
+
+test "plan preview shows the first episode renamed" {
+    let p = plan(["/m/Show.S01E02.mkv", "/m/Show.S01E01.mkv"])
+    assert p.preview() == .Some("Show S01E01.mkv")
+}
+
+test "set name overrides the detected name and is sanitised" {
+    let p = plan(["/m/whatever.S01E01.mkv", "/m/[grp] S01E02 - Other.mkv"])
+    p.set_name("A/B: Show")
+    assert p.confidence == .High
+    let targets = p.targets()
+    assert [t.name.clone() for t in targets] == ["AB Show S01E01.mkv", "AB Show S01E02.mkv"]
+}
+
+test "documented gaps behave predictably" {
+    // Multi-episode files keep only the first episode number.
+    let p = plan(["/m/Show.S01E01-E02.mkv"])
+    assert p.targets()[0].name == "Show S01E01.mkv"
+
+    // An unbracketed year stays in the title (stripping it would break
+    // legitimate titles such as "Class of 1999").
+    let p = plan(["/m/Doctor Who 2005 S11E01 1080p.mkv"])
+    assert p.targets()[0].name == "Doctor Who 2005 S11E01.mkv"
+
+    // Initialisms written with dots lose them along with the separators.
+    let p = plan(["/m/Marvel's Agents of S.H.I.E.L.D. S03E12 1080p.mkv"])
+    assert p.targets()[0].name == "Marvel's Agents of S H I E L D S03E12.mkv"
+
+    // Casing is preserved, never corrected.
+    let p = plan(["/m/its.always.sunny.S07E03.mkv"])
+    assert p.targets()[0].name == "its always sunny S07E03.mkv"
+}
+
+test "already canonical names are stable" {
+    // Running canon twice must not drift.
+    let p = plan(["/m/Severance S02E05.mkv"])
+    assert p.targets()[0].name == "Severance S02E05.mkv"
+    let p = plan(["/m/The Office US S03E10.mp4"])
+    assert p.targets()[0].name == "The Office US S03E10.mp4"
+}
+
