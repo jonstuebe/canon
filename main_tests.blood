@@ -1,0 +1,50 @@
+/// The command line: which folders it accepts, and when it may touch the disk.
+namespace canon
+
+priv fn put(path: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text(path, path)? }
+
+test "a link to a directory is accepted, a link to a file is not" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/real")?
+        put("/file.mkv")?
+        std.sys.Fs.symlink("/real", "/dirlink")?
+        std.sys.Fs.symlink("/file.mkv", "/filelink")?
+        std.sys.Fs.symlink("/gone", "/dangling")?
+        assert is_dir("/real") && is_dir("/dirlink")
+        assert !is_dir("/file.mkv") && !is_dir("/filelink") && !is_dir("/dangling")
+    }
+}
+
+test "a dry run renames nothing, and apply does" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/m")?
+        put("/m/Elio.2025.1080p.mp4")?
+        assert run(["movies", "/m", "--yes"])? == 0
+        assert std.sys.Fs.exists("/m/Elio.2025.1080p.mp4")?
+        assert run(["movies", "/m", "--yes", "--apply"])? == 0
+        assert !std.sys.Fs.exists("/m/Elio.2025.1080p.mp4")?
+        assert std.sys.Fs.read_text("/m/Elio (2025).mp4")? == "/m/Elio.2025.1080p.mp4"
+    }
+}
+
+test "apply refuses the whole batch when a target exists" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/m/Elio (2025).mp4")?
+        put("/m/Elio.2025.1080p.mp4")?
+        put("/m/Fantasia.1940.720p.mkv")?
+        assert run(["movies", "/m", "--yes", "--apply"])? == 1
+        assert std.sys.Fs.exists("/m/Elio.2025.1080p.mp4")?
+        assert std.sys.Fs.exists("/m/Fantasia.1940.720p.mkv")?
+    }
+}
+
+test "apply refuses the whole batch when two files want one name" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/m")?
+        put("/m/Elio.2025.1080p.mp4")?
+        put("/m/Elio.2025.720p.mp4")?
+        assert run(["movies", "/m", "--yes", "--apply"])? == 1
+        assert std.sys.Fs.exists("/m/Elio.2025.1080p.mp4")?
+        assert std.sys.Fs.exists("/m/Elio.2025.720p.mp4")?
+    }
+}

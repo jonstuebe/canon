@@ -1,0 +1,284 @@
+/// Show filenames: find the anchor, extract candidates, decide the show name.
+///
+/// Pure logic only: no I/O, no prompting. `canon.main` drives this. A port of `src/parse.rs`,
+/// where the reasoning behind each pattern is written out in full.
+namespace canon.parse
+
+/// Compiled at build time. A pattern Blood refuses would be `.None`, which a test rules out.
+priv const SXXEYY: Option<regex.Matcher> = (try regex.Matcher.compile(
+    r"(?i)(?:s(?P<s1>\d{1,2})[\s._-]*e(?P<e1>\d{1,3})|(?P<s2>\d{1,2})x(?P<e2>\d{1,3})|season[\s._-]*(?P<s3>\d{1,2})[\s._-]*episode[\s._-]*(?P<e3>\d{1,3}))",
+    regex.CompileOptions {},
+)).ok()
+
+/// Release metadata, trimmed from the trailing end only: that protects the "US" in "The Office US".
+priv const JUNK: Option<regex.Matcher> = (try regex.Matcher.compile(
+    r"(?i)^(?:\d{3,4}p|\d{3,4}i|4k|uhd|hdr\d*|sdr|hevc|h\.?26[45]|x\.?26[45]|xvid|divx|av1|aac\d?|ac3|eac3|dts(?:-?hd)?|truehd|atmos|mp3|flac|\d+bit|\d+ch|web-?dl|web-?rip|webrip|bluray|blu-ray|bdrip|brrip|dvdrip|dvd|hdtv|pdtv|hdrip|remux|proper|repack|internal|extended|uncut|limited|complete|amzn|nf|hulu|dsnp|atvp|hmax|pcok|stan|itunes|subs?|multi|dual|ita|eng|vostfr|rarbg|yts|yify|ettv|eztv|fov|killers|sparks|ntb|ion10|upload|uploaded|by)$",
+    regex.CompileOptions {},
+)).ok()
+
+priv const BRACKETED: Option<regex.Matcher> =
+    (try regex.Matcher.compile(r"[\(\[\{][^\)\]\}]*[\)\]\}]", regex.CompileOptions {})).ok()
+priv const CODEC_DOT: Option<regex.Matcher> =
+    (try regex.Matcher.compile(r"(?i)\b([hx])[\s._-]?(26[45]|265)\b", regex.CompileOptions {})).ok()
+priv const HYPHEN_JOIN: Option<regex.Matcher> =
+    (try regex.Matcher.compile(r"(?i)\b(web|blu|dts)[-._ ](dl|rip|ray|hd)\b", regex.CompileOptions {})).ok()
+priv const DOMAIN: Option<regex.Matcher> = (try regex.Matcher.compile(
+    r"(?i)(?:www\.)?[a-z0-9-]+\.(?:com|net|org|to|tv|me|io|cc|info)\b",
+    regex.CompileOptions {},
+)).ok()
+priv const SCENE_GROUP: Option<regex.Matcher> =
+    (try regex.Matcher.compile(r"-[A-Za-z0-9]{2,}$", regex.CompileOptions {})).ok()
+/// Separator dashes only: spaced, or a doubled run. The hyphen in "Spider-Man" must survive.
+pub const DASHES: Option<regex.Matcher> = (try regex.Matcher.compile(
+    r"\s+[-\x{2013}\x{2014}]+\s*|[-\x{2013}\x{2014}]+\s+|[-\x{2013}\x{2014}]{2,}",
+    regex.CompileOptions {},
+)).ok()
+priv const SPACES: Option<regex.Matcher> =
+    (try regex.Matcher.compile(r"\s{2,}", regex.CompileOptions {})).ok()
+priv const DIR_SEASON_TAIL: Option<regex.Matcher> = (try regex.Matcher.compile(
+    r"(?i)[\s._-]*(?:season[\s._-]*\d{1,2}|s\d{1,2})$",
+    regex.CompileOptions {},
+)).ok()
+
+/// Reduce one side of the anchor to a bare show-name candidate.
+pub fn clean(raw: str) -> str {
+    let s = canon.text.replace_all(BRACKETED, raw.clone(), " ")
+    s = canon.text.replace_all(DOMAIN, move s, " ")
+    s = canon.text.join_groups(CODEC_DOT, move s)
+    s = canon.text.join_groups(HYPHEN_JOIN, move s)
+    let t = canon.text.trim(s).to_owned()
+    // Only a dotted scene name ends in "-GROUP"; "Spider-Man" must keep its second half.
+    if !t.contains(" ") && t.contains(".") {
+        t = canon.text.replace_all(SCENE_GROUP, move t, "")
+    }
+    t = t.replace_ascii_byte('_', ' ').replace_ascii_byte('.', ' ')
+    t = canon.text.replace_all(DASHES, move t, " ")
+
+    let tokens = canon.text.words(t)
+    while tokens.len() > 0 && canon.text.is_match(JUNK, tokens[tokens.len() - 1]) {
+        tokens.truncate(tokens.len() - 1)
+    }
+    let joined = canon.text.replace_all(SPACES, canon.text.join_views(tokens, " "), " ")
+    canon.text.trim_bytes_of(joined, b" -,").to_owned()
+}
+
+priv fn is_reserved(c: u32) -> bool {
+    c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|'
+        || c < 32 || (c >= 127 && c < 160)
+}
+
+/// Strip characters no filesystem will accept in a basename.
+pub fn safe(name: str) -> str {
+    let kept = std.text.with_capacity(name.len())
+    for c: u32 in name.chars() {
+        if !is_reserved(c) { kept.push_scalar(c) }
+    }
+    let s = canon.text.replace_all(SPACES, move kept, " ")
+    canon.text.trim(s).to_owned()
+}
+
+/// The first anchor not glued to a letter or digit on either side.
+priv fn find_anchor(stem: str) -> Option<regex.Captures> {
+    let .Some(re) = SXXEYY else { return .None }
+    for caps in re.captures_all(stem) {
+        let .Some(m) = caps.get(0) else { continue }
+        let before_ok = m.lo == 0
+            || !std.text.is_alphanumeric(std.text.decode_char(stem, std.text.char_start_before(stem, m.lo)).c)
+        let after_ok = m.hi == stem.len() || !std.text.is_alphanumeric(std.text.decode_char(stem, m.hi).c)
+        if before_ok && after_ok { return .Some(caps.clone()) }
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Confidence { High, Medium, Low }
+
+/// One file, with a show-name candidate drawn from each side of the anchor.
+pub struct Episode {
+    pub path: str
+    pub season: u64
+    pub episode: u64
+    pub ext: str
+    pub left: str
+    pub right: str
+    pub dir: str
+}
+
+priv fn push_padded(mut out: str, n: u64) {
+    if n < 10 { out.push("0") }
+    out.push_u64(n)
+}
+
+/// The renamed basename this episode would get under the given show name.
+pub fn Episode.target_with(e: Episode, name: str) -> str {
+    let out = "$name S"
+    push_padded(mut out, e.season)
+    out.push("E")
+    push_padded(mut out, e.episode)
+    out.push(e.ext)
+    out
+}
+
+/// The name of the folder holding `path`, resolving `.` and `..` without touching the disk.
+priv fn parent_name(path: str, cwd: str) -> str {
+    let dir = canon.text.parent(path)
+    let full = if dir.starts_with("/") { dir.to_owned() } else { "$cwd/$dir" }
+    let parts: Vec<view str> = []
+    for part in move std.text.split_views(full, "/") {
+        if part == ".." {
+            if parts.len() > 0 { parts.truncate(parts.len() - 1) }
+        } else if !part.is_empty() && part != "." {
+            parts.push(move part)
+        }
+    }
+    if parts.len() == 0 { "" } else { parts[parts.len() - 1].to_owned() }
+}
+
+priv fn number(caps: regex.Captures, stem: str, a: str, b: str, c: str) -> u64 {
+    let g = caps.name(a) ?? caps.name(b) ?? caps.name(c) ?? regex.Span { lo: 0, hi: 0 }
+    std.text.parse_u64(stem[g.lo..g.hi]) ?? 0
+}
+
+/// Split one path around its anchor. `.None` if it has no anchor. A relative path is taken from `cwd`.
+pub fn parse(path: str, cwd: str) -> Option<Episode> {
+    let base = canon.text.base_name(path)
+    let stem = canon.text.stem(base)
+    let .Some(caps) = find_anchor(stem) else { return .None }
+    let .Some(m) = caps.get(0) else { return .None }
+    let dir = canon.text.replace_all(DIR_SEASON_TAIL, parent_name(path, cwd), "")
+    .Some(Episode {
+        path: path.clone(),
+        season: number(caps, stem, "s1", "s2", "s3"),
+        episode: number(caps, stem, "e1", "e2", "e3"),
+        ext: canon.text.extension(base),
+        left: clean(stem[..m.lo]),
+        right: clean(stem[m.hi..]),
+        dir: clean(dir),
+    })
+}
+
+/// How season numbers look across every file in the directory.
+@derive(Copy, Eq, Show)
+pub enum Season {
+    /// No file had an anchor to read a season number from.
+    Unknown
+    Single(u64)
+    /// Files disagreed on the season number: the lowest and the highest.
+    Varies(u64, u64)
+}
+
+/// `episodes` is sorted by season, so the ends are the lowest and the highest.
+priv fn season_summary(episodes: Vec<Episode>) -> Season {
+    if episodes.len() == 0 { return .Unknown }
+    let first = episodes[0].season
+    let last = episodes[episodes.len() - 1].season
+    if first == last { .Single(first) } else { .Varies(first, last) }
+}
+
+/// A name, and how many files offered it.
+struct Tally { name: str, count: u64 }
+
+/// The most frequent name. A tie goes to the one seen first, so the same files always give the
+/// same answer.
+priv fn top(counts: std.OrderedMap<str, u64>) -> Option<Tally> {
+    let best: Option<Tally> = .None
+    for i in 0..counts.len() {
+        let .Some(n) = counts.value_view_at(i) else { continue }
+        let beats = if best is .Some(b) { n > b.count } else { true }
+        if beats && counts.key_view_at(i) is .Some(name) {
+            best = .Some(Tally { name: name.to_owned(), count: n.to_owned() })
+        }
+    }
+    best
+}
+
+priv fn count(mut counts: std.OrderedMap<str, u64>, name: str) {
+    if name.is_empty() { return }
+    let n = counts.get(name) ?? 0
+    counts.insert(name.clone(), n + 1)
+}
+
+pub struct Decision { pub name: str, pub confidence: Confidence }
+
+/// Pick a single show name for the whole directory. Show names repeat across a season and
+/// episode titles don't, so the side that repeats is the name.
+priv fn decide_dir(episodes: Vec<Episode>) -> Decision {
+    let lefts = std.OrderedMap.new<str, u64>()
+    let rights = std.OrderedMap.new<str, u64>()
+    for e in episodes {
+        count(mut lefts, e.left)
+        count(mut rights, e.right)
+    }
+    let total = episodes.len()
+    let left = top(lefts)
+    let right = top(rights)
+    if left is .Some(l) {
+        if right is .Some(r) {
+            if r.count > 1 && l.count <= 1 {
+                return Decision { name: r.name.clone(), confidence: if r.count == total { .High } else { .Medium } }
+            }
+            let full = l.count > 1 && l.count == total
+            return Decision { name: l.name.clone(), confidence: if full { .High } else { .Medium } }
+        }
+        return Decision { name: l.name.clone(), confidence: if l.count > 1 { .High } else { .Medium } }
+    }
+    if right is .Some(r) {
+        return Decision { name: r.name.clone(), confidence: if r.count > 1 { .High } else { .Low } }
+    }
+    if total > 0 && !episodes[0].dir.is_empty() {
+        return Decision { name: episodes[0].dir.clone(), confidence: .Medium }
+    }
+    Decision { name: "", confidence: .Low }
+}
+
+/// A file left alone, and why.
+pub struct Skip { pub base: str, pub why: str }
+
+/// A file, and the basename it should get.
+pub struct Target { pub path: str, pub name: str }
+
+/// One name and season picture for every file in a show directory, plus what couldn't be parsed.
+pub struct Plan {
+    pub name: str
+    pub confidence: Confidence
+    pub season: Season
+    pub episodes: Vec<Episode>
+    pub skipped: Vec<Skip>
+}
+
+/// One example rename, to show what the chosen name looks like applied.
+pub fn Plan.preview(p: Plan) -> Option<str> {
+    if p.episodes.len() == 0 { .None } else { .Some(p.episodes[0].target_with(p.name)) }
+}
+
+pub fn Plan.targets(p: Plan) -> Vec<Target> {
+    [Target { path: e.path.clone(), name: e.target_with(p.name) } for e in p.episodes]
+}
+
+/// Apply a hand-typed name, overriding whatever was detected.
+pub fn Plan.set_name(mut p: Plan, name: str) {
+    p.name = safe(name)
+    p.confidence = .High
+}
+
+/// Resolve every file in one show directory into a single `Plan`.
+pub fn plan_dir(paths: Vec<str>, cwd: str) -> Plan {
+    let episodes: Vec<Episode> = []
+    let skipped: Vec<Skip> = []
+    for path in paths {
+        match move parse(path, cwd) {
+            .Some(e) => episodes.push(e),
+            .None => skipped.push(Skip { base: canon.text.base_name(path).to_owned(), why: "no SxxEyy anchor" }),
+        }
+    }
+    episodes.sort_by { a, b => a.season.cmp(b.season).then(a.episode.cmp(b.episode)) }
+    let decision = decide_dir(episodes)
+    let season = season_summary(episodes)
+    Plan { name: decision.name.clone(), confidence: decision.confidence, season, episodes, skipped }
+}
+
+test "every pattern compiled" {
+    assert SXXEYY.is_some() && JUNK.is_some() && BRACKETED.is_some() && CODEC_DOT.is_some()
+    assert HYPHEN_JOIN.is_some() && DOMAIN.is_some() && SCENE_GROUP.is_some() && DASHES.is_some()
+    assert SPACES.is_some() && DIR_SEASON_TAIL.is_some()
+}

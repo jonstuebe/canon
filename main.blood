@@ -1,0 +1,438 @@
+/// The interactive CLI: `canon shows <dir>`, `canon movies <dir>` and `canon books <dir>`.
+namespace canon
+
+priv const BOLD: str = "\u{1b}[1m"
+priv const DIM: str = "\u{1b}[2m"
+priv const RED: str = "\u{1b}[31m"
+priv const YEL: str = "\u{1b}[33m"
+priv const GRN: str = "\u{1b}[32m"
+priv const OFF: str = "\u{1b}[0m"
+
+priv const VERSION: str = "canon 0.2.0\n"
+
+priv const USAGE: str = """
+    canon -- rename media files to a canonical name
+
+    USAGE:
+        canon shows  [OPTIONS] <DIRECTORY>
+        canon movies [OPTIONS] <DIRECTORY>
+        canon books  [OPTIONS] <DIRECTORY>
+
+    OPTIONS:
+        --apply           perform the renames (default: dry run)
+        --yes             skip confirmation, accept every detected name
+        -h, --help        show this help
+        -V, --version     show version
+
+    shows:
+        Every file directly inside DIRECTORY is assumed to belong to one show.
+        canon decides a single name for all of them (agreement across files,
+        falling back to the directory name) and confirms it once, renaming to
+        "Show Name SxxEyy.ext".
+
+    movies:
+        Every file directly inside DIRECTORY is assumed to be a different movie.
+        canon renames each to "Title (Year).ext", listing every result; it only
+        stops to ask when a file's year (and so its title) can't be found.
+
+    books:
+        Every file directly inside DIRECTORY is assumed to be a different
+        audiobook. canon renames each to "Author - Series NN - Title.ext",
+        dropping the author or series when the name doesn't reveal one; it only
+        stops to ask when no author could be told apart from the title.
+
+    """
+
+pub struct Args { pub dir: str, pub apply: bool = false, pub yes: bool = false }
+
+pub enum Parsed {
+    Run(Args)
+    Help
+    Version
+    /// What was wrong, for stderr.
+    Bad(str)
+}
+
+/// Read the words after the subcommand `sub`.
+pub fn parse_args(sub: str, words: [str]) -> Parsed {
+    let args = Args { dir: "" }
+    let has_dir = false
+    for a in words {
+        if a == "--apply" {
+            args.apply = true
+        } else if a == "--yes" || a == "-y" {
+            args.yes = true
+        } else if a == "-h" || a == "--help" {
+            return .Help
+        } else if a == "-V" || a == "--version" {
+            return .Version
+        } else if a.starts_with("-") && a.len() > 1 {
+            return .Bad("unknown flag: $a")
+        } else if has_dir {
+            return .Bad("canon $sub takes one directory; got an extra argument: $a")
+        } else {
+            args.dir = a.clone()
+            has_dir = true
+        }
+    }
+    if !has_dir { return .Bad("no directory given (try `canon $sub --help`)") }
+    .Run(args)
+}
+
+priv fn why(e: std.sys.IoError) -> str {
+    match e.kind {
+        .NotFound => "No such file or directory (os error 2)",
+        .Denied => "Permission denied (os error 13)",
+        .NotPermitted => "Operation not permitted (os error 1)",
+        _ => "$e",
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$line\n")?
+}
+
+/// Every regular file directly inside `dir`, sorted for deterministic output.
+priv fn read_dir_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files = [canon.text.join_path(dir, e.name) for e in std.sys.Fs.list(dir)? if e.kind == std.sys.FileKind.File]
+    files.sort()
+    files
+}
+
+/// Prompts on /dev/tty when there is one, so stdin can be a pipe, falling back to stdin.
+linear struct Console { tty: Option<std.os.Fd>, pending: std.bytes.Bytes }
+
+priv fn console_open() -> Console needs { std.sys.Fs } {
+    Console { tty: (try std.sys.Fs.open("/dev/tty", .ReadWrite)).ok(), pending: std.bytes.Bytes.new() }
+}
+
+priv fn console_close(move c: Console) needs { std.sys.Fs } {
+    let Console { tty, .. } = move c
+    match move tty {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd),
+        .None => {},
+    }
+}
+
+/// Take one line out of `pending`, or all of it at the end of input.
+priv fn take_line(mut pending: std.bytes.Bytes, ended: bool) -> Option<str> {
+    let bytes = pending.view_of()
+    let n = bytes.len()
+    let end = n
+    for i in 0..n {
+        if bytes[i] == '\n' {
+            end = i
+            break
+        }
+    }
+    if end == n && (!ended || n == 0) { return .None }
+    let line = std.text.from_utf8_lossy(bytes[..end])
+    let rest = if end < n { bytes[end + 1..].to_vec() } else { [] }
+    pending = std.bytes.Bytes.from_vec(move rest)
+    .Some(canon.text.trim(line).to_owned())
+}
+
+/// Ask on the terminal. `.None` when it can't be used.
+priv fn ask_tty(fd: std.os.Fd, mut pending: std.bytes.Bytes, msg: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write_all(fd, msg)?
+        let ended = false
+        while !ended {
+            if take_line(mut pending, false) is .Some(line) { return .Some(line.clone()) }
+            ended = std.sys.Fs.read_some(fd, mut pending)? == 0
+        }
+        take_line(mut pending, true)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// The end of stdin answers "n": decline, never a blanket yes.
+priv fn ask(mut c: Console, msg: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if c.tty is .Some(fd) {
+        if ask_tty(fd, mut c.pending, msg) is .Some(line) { return line.clone() }
+    }
+    if c.tty.is_some() {
+        match move std.mem.replace(mut c.tty, .None) {
+            .Some(fd) => std.sys.Fs.close_quiet(move fd),
+            .None => {},
+        }
+        c.pending = std.bytes.Bytes.new()
+    }
+    std.sys.Stdio.write_out(msg)?
+    let ended = false
+    while !ended {
+        if take_line(mut c.pending, false) is .Some(line) { return line.clone() }
+        ended = (std.sys.Stdio.read_in(mut c.pending) ?? 0) == 0
+    }
+    if take_line(mut c.pending, true) is .Some(line) { line.clone() } else { "n" }
+}
+
+priv fn mark(c: canon.parse.Confidence) -> str {
+    match c {
+        .High => "${GRN}high${OFF}",
+        .Medium => "${YEL}medium${OFF}",
+        .Low => "${RED}LOW${OFF}",
+    }
+}
+
+priv fn say_nothing_to_do(skipped: Vec<canon.parse.Skip>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    say("Nothing to rename.")?
+    for s in skipped { say("  ${DIM}SKIP  ${s.base}  (${s.why})${OFF}")? }
+}
+
+// --- shows ---
+
+priv fn show_summary(plan: canon.parse.Plan) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    say("")?
+    let name = if plan.name.is_empty() { "${DIM}(none found)${OFF}" } else { plan.name.clone() }
+    say("${BOLD}Show Name:${OFF} $name")?
+    match plan.season {
+        .Single(n) => say("${BOLD}Season Number:${OFF} $n")?,
+        .Varies(a, b) => say("${BOLD}Season Number:${OFF} varies ($a-$b)")?,
+        .Unknown => {},
+    }
+    say("${BOLD}Confidence:${OFF} ${mark(plan.confidence)}")?
+    if plan.preview() is .Some(p) {
+        let count = plan.episodes.len()
+        let suffix = if count > 1 { "  ${DIM}($count files)${OFF}" } else { "" }
+        say("${BOLD}Preview:${OFF} $p$suffix")?
+    }
+}
+
+/// One confirmation for the whole directory: accept, decline, or type a name. False on a decline.
+priv fn confirm_show(mut plan: canon.parse.Plan, yes: bool, mut c: Console) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    while true {
+        show_summary(plan)?
+        if yes { return true }
+        let answer = canon.text.lower(ask(mut c, "\naccept: Y/n/e > ")?)
+        if answer == "" || answer == "y" { return true }
+        if answer == "n" { return false }
+        if answer == "e" {
+            let typed = ask(mut c, "Show name > ")?
+            if !typed.is_empty() { plan.set_name(typed) }
+        } else {
+            say("${YEL}?${OFF}")?
+        }
+    }
+    false
+}
+
+priv fn cmd_shows(args: Args, paths: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let cwd = if args.dir.starts_with("/") { "" } else { std.sys.Fs.resolve(".")? }
+    let plan = canon.parse.plan_dir(paths, cwd)
+    if plan.episodes.len() == 0 {
+        say_nothing_to_do(plan.skipped)?
+        return 0
+    }
+    if args.yes && plan.name.is_empty() {
+        std.sys.Stdio.eprintln("canon: --yes given but no show name could be detected; run without --yes to type one")
+        return 1
+    }
+    let c = console_open()
+    defer console_close(move c)
+    if !confirm_show(mut plan, args.yes, mut c)? {
+        say("\nAborted, nothing renamed.")?
+        return 0
+    }
+    apply_renames(plan.targets(), plan.skipped, args.apply)?
+}
+
+// --- movies and books: list every line, stop only at a LOW one ---
+
+priv fn padded(target: str, width: u64) -> str {
+    let out = ""
+    out.push_pad_end(target, width, std.text.Char(32))
+    out
+}
+
+priv fn cmd_movies(args: Args, paths: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let plan = canon.movie.plan_movies(paths)
+    if plan.items.len() == 0 {
+        say_nothing_to_do(plan.skipped)?
+        return 0
+    }
+    say("")?
+    let c = console_open()
+    defer console_close(move c)
+    let width: u64 = 0
+    for item in plan.items { width = std.num.max(width, item.target().len()) }
+    let targets: Vec<canon.parse.Target> = []
+    for item in mut plan.items {
+        let base = canon.text.base_name(item.path).to_owned()
+        if item.confidence == .Low {
+            if args.yes {
+                plan.skipped.push(canon.parse.Skip { base, why: "low confidence, no year found" })
+                continue
+            }
+            let typed = ask(mut c, "${padded(item.target(), width)} [${mark(.Low)}] -> type title or Enter to skip: ")?
+            if typed.is_empty() {
+                plan.skipped.push(canon.parse.Skip { base, why: "no year found, skipped" })
+                continue
+            }
+            item.set_title(typed)
+        } else {
+            say("${padded(item.target(), width)} [${mark(item.confidence)}]")?
+        }
+        targets.push(canon.parse.Target { path: item.path.clone(), name: item.target() })
+    }
+    apply_renames(targets, plan.skipped, args.apply)?
+}
+
+priv fn cmd_books(args: Args, paths: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let plan = canon.book.plan_books(paths)
+    if plan.items.len() == 0 {
+        say_nothing_to_do(plan.skipped)?
+        return 0
+    }
+    say("")?
+    let c = console_open()
+    defer console_close(move c)
+    let width: u64 = 0
+    for item in plan.items { width = std.num.max(width, item.target().len()) }
+    let targets: Vec<canon.parse.Target> = []
+    for item in mut plan.items {
+        let base = canon.text.base_name(item.path).to_owned()
+        if item.confidence == .Low {
+            if args.yes {
+                plan.skipped.push(canon.parse.Skip { base, why: "low confidence, no author found" })
+                continue
+            }
+            let typed = ask(mut c, "${padded(item.target(), width)} [${mark(.Low)}] -> type author or Enter to skip: ")?
+            if typed.is_empty() {
+                plan.skipped.push(canon.parse.Skip { base, why: "no author found, skipped" })
+                continue
+            }
+            item.set_author(typed)
+        } else {
+            say("${padded(item.target(), width)} [${mark(item.confidence)}]")?
+        }
+        targets.push(canon.parse.Target { path: item.path.clone(), name: item.target() })
+    }
+    apply_renames(targets, plan.skipped, args.apply)?
+}
+
+// --- shared: safety checks and renames, once a target list has been confirmed ---
+
+struct Move { path: str, dest: str, name: str }
+
+/// The name of every move whose destination an earlier move already takes.
+priv fn find_collisions(planned: Vec<Move>) -> Vec<str> {
+    let seen = Set.new<str>()
+    let names: Vec<str> = []
+    for m in planned {
+        if !seen.insert(m.dest.clone()) { names.push(m.name.clone()) }
+    }
+    names
+}
+
+test "every move after the first to want a destination collides" {
+    let moves = [Move { path: "/m/$i", dest: "/m/$name", name: name.clone() } for (i, name) in [("1", "A"), ("2", "B"), ("3", "A"), ("4", "A")]]
+    assert find_collisions(moves) == ["A", "A"]
+}
+
+priv fn apply_renames(targets: Vec<canon.parse.Target>, skipped: Vec<canon.parse.Skip>, apply: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let planned: Vec<Move> = []
+    let unchanged: u64 = 0
+    for t in targets {
+        if canon.text.base_name(t.path) == t.name {
+            unchanged += 1
+        } else {
+            let dest = canon.text.join_path(canon.text.parent(t.path), t.name)
+            planned.push(Move { path: t.path.clone(), dest, name: t.name.clone() })
+        }
+    }
+
+    let collisions = find_collisions(planned)
+    let exists: Vec<str> = []
+    for m in planned {
+        if std.sys.Fs.exists(m.dest) ?? false { exists.push(m.name.clone()) }
+    }
+
+    say("\n${BOLD}Summary${OFF}")?
+    say("  ${planned.len()} file(s) to rename")?
+    if unchanged > 0 { say("  ${DIM}$unchanged file(s) already correctly named${OFF}")? }
+    for s in skipped { say("  ${DIM}skipped: ${s.base}  (${s.why})${OFF}")? }
+    for n in collisions { say("  ${RED}COLLISION: two files both want $n${OFF}")? }
+    for n in exists { say("  ${RED}EXISTS: $n is already on disk${OFF}")? }
+
+    if planned.len() == 0 { return 0 }
+    if !apply {
+        say("\n${DIM}Dry run. Re-run with --apply to perform these renames.${OFF}")?
+        return 0
+    }
+    if collisions.len() > 0 || exists.len() > 0 {
+        say("\n${RED}Refusing to apply: resolve the conflicts above first.${OFF}")?
+        return 1
+    }
+
+    let done: u64 = 0
+    for m in planned {
+        try {
+            std.sys.Fs.rename(m.path, m.dest)?
+            done += 1
+        } catch {
+            e => say("  ${RED}FAILED ${canon.text.base_name(m.path)}: ${why(e)}${OFF}")?,
+        }
+    }
+    say("Renamed $done file(s).")?
+    if done < planned.len() { 1 } else { 0 }
+}
+
+/// Whether `path` is a directory, or a link to one: `stat` alone doesn't follow links.
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind == std.sys.FileKind.Dir } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn usage_error(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("canon: $msg")
+    2
+}
+
+/// Run the command line `words`, answering its exit status.
+pub fn run(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if words.len() == 0 {
+        std.sys.Stdio.write_out(USAGE)?
+        return 2
+    }
+    let sub = words[0]
+    if sub == "-h" || sub == "--help" {
+        std.sys.Stdio.write_out(USAGE)?
+        return 0
+    }
+    if sub == "-V" || sub == "--version" {
+        std.sys.Stdio.write_out(VERSION)?
+        return 0
+    }
+    if sub != "shows" && sub != "movies" && sub != "books" {
+        return usage_error("unknown subcommand '$sub' (expected 'shows', 'movies' or 'books')")
+    }
+    match parse_args(sub, words[1..]) {
+        .Help => {
+            std.sys.Stdio.write_out(USAGE)?
+            0
+        },
+        .Version => {
+            std.sys.Stdio.write_out(VERSION)?
+            0
+        },
+        .Bad(msg) => usage_error(msg),
+        .Run(args) => {
+            if !is_dir(args.dir) { return usage_error("not a directory: ${args.dir}") }
+            let paths = try { read_dir_files(args.dir)? } catch {
+                e => return usage_error("can't read ${args.dir}: ${why(e)}"),
+            }
+            if sub == "shows" {
+                cmd_shows(args, paths)?
+            } else if sub == "movies" {
+                cmd_movies(args, paths)?
+            } else {
+                cmd_books(args, paths)?
+            }
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try { run(std.os.args())? } catch { std.sys.IoError { .. } => 1 }
+}

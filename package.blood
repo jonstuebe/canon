@@ -1,0 +1,9 @@
+Package {
+    name: "canon"
+    version: "0.2.0"
+    entry: "canon.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "regex", source: .Blood, caps: [] }
+    ]
+}

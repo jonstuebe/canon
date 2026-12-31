@@ -23,9 +23,16 @@ see [How `canon books` works](#canon-books).
 
 ## Install
 
+Needs [mise](https://mise.jdx.dev), which installs the pinned
+[Blood](mise.toml) compiler, and Clang 16+.
+
 ```sh
-cargo install --path .
+mise install
+mise run install    # test, build, and copy to ~/.local/bin/canon
 ```
+
+The first run downloads the name dictionary. There is no published release:
+installing from a checkout is the release.
 
 ## Use
 
@@ -309,22 +316,24 @@ looks like the same batch idea, does not change that. Two also truncate
 ## Development
 
 ```sh
-cargo test          # tests covering anchors, cleaning, decisions, gaps
+mise run test     # check, lint and tests
+mise run build    # release binary, ./canon
 ```
 
-`src/parse.rs` (shows), `src/movie.rs` (movies) and `src/book.rs` (audiobooks)
-are independent, pure-logic modules with their own test files
-(`tests/parse_tests.rs`, `tests/movie_tests.rs`, `tests/book_tests.rs`);
-`main.rs` only wires I/O and prompting around whichever one the subcommand
-picks. `book.rs` reuses `parse.rs`'s `clean`/`safe`/`Confidence` and adds its
-own audiobook-specific junk list on top.
+`parse.blood` (shows), `movie.blood` (movies) and `book.blood` (audiobooks) are
+independent, pure-logic modules, each with its own `*_tests.blood` file;
+`main.blood` only wires I/O and prompting around whichever one the subcommand
+picks. `book.blood` reuses `parse.blood`'s `clean`/`safe`/`Confidence` and adds
+its own audiobook-specific junk list on top. `text.blood` holds string helpers.
 
-`gender_guesser` is the only non-`regex` dependency and is used by `book.rs`
-alone. Its 4.5 MB dictionary is `include_bytes!`-ed and parsed lazily into a
-`OnceLock` on the first lookup, so `canon shows` and `canon movies` never pay
-for it (~4 ms vs ~11 ms per run); it takes the release binary from 1.6 MB to
-5.9 MB. Note that the crate is MIT but the bundled `nam_dict.txt` is under the
-GNU Free Documentation License.
+`names.blood` parses the 4.5 MB name dictionary on the first lookup, so
+`canon shows` and `canon movies` never pay for it (~1.4 ms vs ~5.4 ms per run).
+`gen_dict.sh` generates it as `names_dict.blood` from the `gender_guesser` Rust
+crate. It is not committed: the crate is MIT but the dictionary itself is under
+the GNU Free Documentation License.
+
+To release: bump `version` in `package.blood` and `VERSION` in `main.blood`,
+merge to `main`, then run `mise run install`.
 
 ## License
 
