@@ -379,8 +379,9 @@ priv fn apply_renames(targets: Vec<canon.parse.Target>, skipped: Vec<canon.parse
     if done < planned.len() { 1 } else { 0 }
 }
 
+/// Whether `path` is a directory, or a link to one: `stat` alone doesn't follow links.
 priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
-    try { std.sys.Fs.stat(path)?.kind == std.sys.FileKind.Dir } catch { std.sys.IoError { .. } => false }
+    try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind == std.sys.FileKind.Dir } catch { std.sys.IoError { .. } => false }
 }
 
 priv fn usage_error(msg: str) -> u8 needs { std.sys.Stdio } {
